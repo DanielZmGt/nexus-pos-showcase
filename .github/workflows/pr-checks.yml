@@ -1,0 +1,204 @@
+name: PR checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '**'
+      - '!**.md'
+      - 'RELEASE-completo.md'
+      - 'docs/manual/17-endurecimiento-post-instalacion.md'
+      - 'docs/manual/07-modulos-negocio.md'
+      - 'README.md'
+  # Sin `push: [main]`: el codigo llega a main por PR y ya corrio sobre el
+  # merge commit de refs/pull/N/merge; la corrida post-merge repetia los jobs
+  # sin que nada la consumiera (ni release.ps1, ni release.yml, ni proteccion
+  # de rama). El unico push directo es el commit del bump de release, que la
+  # siguiente PR verifica como su base. workflow_dispatch queda para correr
+  # main a mano, a costo cero si no se usa. Detalle: docs/manual/19-tests-ci.md §19.6.6.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  php-lint:
+    name: PHP lint (sintaxis + patrones)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+
+      - name: Instalar PHP 8.2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.2'
+          # zip: tests/asistente escribe y abre xlsx/docx; sin ella descarga_test falla en CI.
+          extensions: zip
+          coverage: none
+
+      - name: php -l del repo + patrones prohibidos
+        run: bash tests/csrf/lint.sh
+
+  timezone-tests:
+    name: Pruebas de zona horaria
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+
+      - name: Instalar PHP 8.2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.2'
+          coverage: none
+
+      - name: Suite unitaria de timezone
+        run: php tests/timezone/timezone_test.php
+
+      - name: Suite unitaria de migración tz
+        run: php tests/timezone/tz_migracion_test.php
+
+  sqlite-affinity:
+    name: Regresión SQLite del guard de stock
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+
+      - name: Instalar PHP 8.2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.2'
+          extensions: pdo_sqlite, sqlite3
+          coverage: none
+
+      - name: Test de afinidad SQLite del UPDATE de stock
+        run: php tests/sqlite_affinity/sale_stock_guard_test.php
+
+      - name: Test del traductor INSERT IGNORE en SQLite
+        run: php tests/sqlite_affinity/insert_ignore_test.php
+
+  node-tests:
+    name: Suites Node (báscula + paridad de tema + cliente del POS)
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+
+      - name: Instalar PHP 8.2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.2'
+          # tokenizer: comision_tarjeta.test.js invoca php para limpiar comentarios (token_get_all).
+          extensions: tokenizer
+          coverage: none
+
+      - name: Instalar Node LTS
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 'lts/*'
+
+      - name: node --test de báscula, paridad de tema y cliente del POS
+        run: node --test --test-timeout=60000 --test-force-exit tests/scale/*.test.js tests/theme/parity.test.js tests/pos_cliente_js/*.test.js tests/impresion_js/*.test.js tests/escaner_js/*.test.js tests/tutor_js/*.test.js tests/asistente_js/*.test.js
+
+  phase-tests:
+    name: Runners de fases del audit
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+
+      - name: Instalar PHP 8.2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.2'
+          extensions: pdo_sqlite, sqlite3
+          coverage: none
+
+      - name: Instalar Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.x'
+
+      - name: Instalar pytest
+        run: python -m pip install --quiet pytest cryptography
+
+      - name: Runner Fase 1
+        run: bash tests/run_phase1.sh
+
+      - name: Runner Fase 2
+        run: bash tests/run_phase2.sh
+
+      - name: Runner Fase 3
+        run: bash tests/run_phase3.sh
+
+  schema-drift:
+    name: Drift de esquema SQL
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      # fetch-depth 0: tests/release corre bootstrap-compat contra el arbol real,
+      # que busca el ultimo `chore(release): bump` alcanzable desde HEAD; un clon
+      # de profundidad 1 (el merge commit de refs/pull/N/merge) no lo trae y la
+      # herramienta sale 2 sin veredicto. Solo este job lo necesita.
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          fetch-depth: 0
+
+      - name: Instalar Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.x'
+
+      - name: Instalar pytest
+        run: python -m pip install --quiet pytest cryptography
+
+      - name: Comparar install.sql vs install_sqlite.sql
+        run: python -m pytest tests/python/test_schema_drift.py
+
+      - name: Guards de release (unit)
+        run: python -m pytest tests/release
+
+  python-unit:
+    name: Suites Python sin app
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+
+      # Varios modulos de tests/python (test_cfdi_builder, test_reparto_fifo,
+      # test_router_security, etc.) corren PHP real via nx_php.php_bin(); sin
+      # el binario aqui esos modulos fallan al arrancar el subproceso.
+      - name: Instalar PHP 8.2
+        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240
+        with:
+          php-version: '8.2'
+          extensions: pdo_sqlite, sqlite3
+          coverage: none
+
+      - name: Instalar Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.x'
+
+      - name: Instalar pytest
+        run: python -m pip install --quiet pytest cryptography requests
+
+      - name: Modulos que no requieren la app
+        run: |
+          mods=$(grep -Ln 'needs_app\|needs_db\|POS_E2E' tests/python/test_*.py | tr '\n' ' ')
+          echo "corriendo: $mods"
+          test -n "$mods" || { echo "::error::el filtro no selecciono ningun modulo"; exit 1; }
+          python -m pytest $mods -q

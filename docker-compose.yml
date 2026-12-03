@@ -1,0 +1,55 @@
+# Nexus POS – stack de desarrollo
+# App:        http://localhost:8090
+
+services:
+  app:
+    build: .
+    container_name: ${NEXUS_STACK:-nexus}-app
+    hostname: nexus-app
+    restart: unless-stopped
+    volumes:
+      # Bind mount: edita el código en el host y se refleja en vivo
+      - .:/var/www/html
+      - ./tests/fixtures/portable.marker:/var/www/html/.portable:ro
+    ports:
+      # Contenedor escucha en 8080 (no 80) porque corre como www-data sin
+      # privilegio para bindear puertos <1024. Mapping del host queda
+      # 8090 → la URL pública no cambia.
+      - "${NEXUS_PORT_APP:-8090}:8080"
+    healthcheck:
+      # Confirma que Apache responde y PHP procesa requests antes de marcar el
+      # servicio como healthy. `-f` falla en HTTP >=400. `/index.php` siempre
+      # responde 200/302 a un GET no autenticado (redirect al login). 5XX o
+      # connection refused = fail.
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:8080/index.php || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+  caddy:
+    # Reverse proxy HTTPS local con cert mkcert. La cámara del POS móvil
+    # solo funciona detrás de HTTPS; este servicio cubre ese requisito en
+    # despliegues LAN sin depender de un túnel a internet.
+    #
+    # Pre-requisito una sola vez por máquina:
+    #   1. winget install FiloSottile.mkcert
+    #   2. mkcert -install
+    #   3. .\caddy\regen-cert.ps1
+    image: caddy:2-alpine
+    container_name: ${NEXUS_STACK:-nexus}-caddy
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/certs:/etc/caddy/certs:ro
+      - nexus-caddy-data:/data
+      - nexus-caddy-config:/config
+
+volumes:
+  nexus-caddy-data:
+  nexus-caddy-config:

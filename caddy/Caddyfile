@@ -1,0 +1,45 @@
+# Nexus POS – Reverse proxy HTTPS local con cert mkcert.
+#
+# Caddy escucha en :443 con un cert generado localmente por mkcert (CA de
+# desarrollo, válido en máquinas con la rootCA instalada). Hace reverse proxy
+# al servicio `app` (PHP+Apache) que corre en el puerto 8080 dentro de la red
+# de Docker compose (Audit 4.2 — antes era 80; ahora Apache no es root y no
+# puede bindear <1024).
+#
+# Para regenerar el cert (cambio de IP, agregar SAN, etc.):
+#   .\caddy\regen-cert.ps1
+# Y reiniciar Caddy:
+#   docker compose restart caddy
+
+{
+    # No intentar provisión de Let's Encrypt — esto es LAN, no tenemos
+    # un dominio público ni queremos pegarle a la API de ACME.
+    auto_https off
+    # Logs un poco más legibles
+    log {
+        output stdout
+        format console
+    }
+}
+
+# Redirige HTTP→HTTPS para los clientes que no lleven el esquema explícito.
+:80 {
+    redir https://{host}{uri} permanent
+}
+
+# Hosts cubiertos por el cert (ver caddy/certs/pos.crt). Si agregas un SAN
+# nuevo (otra IP, dominio interno), regenera el cert y mete el nombre acá.
+pos.local, localhost, 127.0.0.1 {
+    tls /etc/caddy/certs/pos.crt /etc/caddy/certs/pos.key
+
+    # La app es PHP+Apache; Caddy le pasa todo, incluido WebSockets si los
+    # llegamos a usar más adelante.
+    reverse_proxy app:8080 {
+        # Mandamos los headers para que la app sepa que está detrás de
+        # un proxy HTTPS (por si alguna lógica genera links absolutos).
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up Host {host}
+    }
+}
